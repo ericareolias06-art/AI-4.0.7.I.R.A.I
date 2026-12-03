@@ -33,6 +33,22 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     private val prefs = activity.getSharedPreferences("irai_maps", Context.MODE_PRIVATE)
     private val manager = activity.getSystemService(Context.LOCATION_SERVICE) as LocationManager
     private val http = OkHttpClient.Builder().callTimeout(12, TimeUnit.SECONDS).build()
+    private val navigation = IraiNavigation(http)
+    private var route: IraiNavigation.Route? = null
+    private var routeLine: org.maplibre.android.annotations.Polyline? = null
+    private var target: LatLng? = null
+    private var targetName = ""
+    private var routeBusy = false
+    private var routeEpoch = 0
+    private var progress = 0
+    private var nextTurn = 0
+    private var offRouteCount = 0
+    private var lastRouteRequest = 0L
+    private var avoidHighways = false
+    private var pendingRestrooms = false
+    private var restroomBusy = false
+    private var pendingNavigate = false
+    private var navLabel: TextView? = null
     private var dialog: Dialog? = null
     private var view: MapView? = null
     private var map: MapLibreMap? = null
@@ -64,6 +80,9 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
             }
             refresh()
             lookup(false)
+            if (pendingRestrooms) findRestrooms()
+            if (pendingNavigate && target != null) requestRoute()
+            updateNavigation(fix)
         }
         override fun onProviderEnabled(provider: String) {}
         override fun onProviderDisabled(provider: String) { location = null; refresh() }
@@ -130,6 +149,8 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
             panel.addView(bar)
             status = label("GPS and online maps • Follow posted road signs", 13f)
             panel.addView(status)
+            navLabel = label("No active route", 17f)
+            panel.addView(navLabel)
             search = EditText(activity).apply {
                 hint = "Search address or place"; setSingleLine(true)
                 setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY)
@@ -153,13 +174,20 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
             }, LinearLayout.LayoutParams(0, -2, 1f))
             controls.addView(button("Close") { d.dismiss() }, LinearLayout.LayoutParams(0, -2, 1f))
             panel.addView(controls)
+            val actions = LinearLayout(activity)
+            actions.addView(button("Route") { requestRoute() }, LinearLayout.LayoutParams(0, -2, 1f))
+            actions.addView(button("Restrooms") { pendingRestrooms = true; findRestrooms() }, LinearLayout.LayoutParams(0, -2, 1f))
+            actions.addView(button("Report") { reportMenu() }, LinearLayout.LayoutParams(0, -2, 1f))
+            panel.addView(actions)
+            panel.addView(button("Stop route") { pendingNavigate = false; stopRoute() })
+            panel.addView(label("Online route and restroom requests send location to map services. Reports stay on this phone.", 12f))
             val online = CheckBox(activity).apply {
                 text = "Online speed limits (test service; sends GPS)"
                 setTextColor(Color.WHITE)
                 isChecked = prefs.getBoolean("lookup", false)
                 setOnCheckedChangeListener { _, checked ->
                     prefs.edit().putBoolean("lookup", checked).apply()
-                    if (!checked) { generation++; busy = false; limit = null; refresh() } else lookup(true)
+                    if (!checked) { limit = null; refresh() } else lookup(true)
                 }
             }
             panel.addView(online)
@@ -223,14 +251,127 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
                 if (result == null) { status?.text = "Place not found. Try a full address."; return@runOnUiThread }
                 follow = false
                 val point = LatLng(result.latitude, result.longitude)
+                stopRoute()
+                target = point; targetName = result.getAddressLine(0) ?: query
                 map?.let { m ->
                     destination?.let { m.removeMarker(it) }
                     destination = m.addMarker(MarkerOptions().position(point).title(query))
                     m.moveCamera(CameraUpdateFactory.newLatLngZoom(point,15.0))
                 }
                 status?.text = result.getAddressLine(0) ?: query
+                if (pendingNavigate) requestRoute()
             }
         }
+    }
+    private fun requestRoute() {
+        val end = target ?: run { status?.text = "Search for a destination first."; return }
+        val start = fresh() ?: run { pendingNavigate = true; navLabel?.text = "Waiting for GPS"; return }
+        if (routeBusy || paused) return
+        pendingNavigate = false
+        routeBusy = true
+        lastRouteRequest = SystemClock.elapsedRealtime()
+        val token = ++routeEpoch
+        val session = generation
+        val avoid = avoidHighways
+        navLabel?.text = "Calculating route…"
+        thread {
+            val result = runCatching { navigation.route(start, end, avoid) }.getOrNull()
+            activity.runOnUiThread {
+                if (token != routeEpoch || session != generation || dialog?.isShowing != true) return@runOnUiThread
+                routeBusy = false
+                if (result == null) { navLabel?.text = "Route unavailable. Try again."; return@runOnUiThread }
+                routeLine?.let { map?.removePolyline(it) }
+                route = result; progress = 0; nextTurn = 0; offRouteCount = 0
+                routeLine = map?.addPolyline(org.maplibre.android.annotations.PolylineOptions()
+                    .addAll(result.points).color(Color.rgb(94, 150, 255)).width(6f))
+                follow = true
+                navLabel?.text = String.format(Locale.US, "%.1f mi • %d min", result.miles, (result.seconds / 60).roundToInt())
+                say("Route to $targetName is ready. Estimated travel time is ${(result.seconds / 60).roundToInt()} minutes.")
+            }
+        }
+    }
+    private fun updateNavigation(fix: Location) {
+        val active = route ?: return
+        if (fresh() == null || routeBusy) return
+        val points = active.points
+        val first = (progress - 5).coerceAtLeast(0)
+        val last = (progress + 250).coerceAtMost(points.lastIndex)
+        var closest = progress
+        var distance = Float.MAX_VALUE
+        for (i in first..last) {
+            val d = IraiNavigation.distance(fix, points[i])
+            if (d < distance) { distance = d; closest = i }
+        }
+        if (distance > 120f) {
+            offRouteCount++
+            if (offRouteCount >= 3 && SystemClock.elapsedRealtime() - lastRouteRequest > 30_000) requestRoute()
+            return
+        }
+        offRouteCount = 0
+        progress = maxOf(progress, closest)
+        if (progress >= points.lastIndex - 2 && IraiNavigation.distance(fix, points.last()) < 35f) {
+            say("You are near your destination. Check your surroundings.")
+            stopRoute(); return
+        }
+        while (nextTurn < active.turns.size && active.turns[nextTurn].index < progress - 2) nextTurn++
+        val turn = active.turns.getOrNull(nextTurn) ?: return
+        val remaining = IraiNavigation.distance(fix, points[turn.index])
+        navLabel?.text = "${turn.instruction}\n${(remaining / 0.3048).roundToInt()} ft away"
+        if (remaining < 75f) { nextTurn++; say(turn.instruction) }
+    }
+    private fun stopRoute() {
+        routeEpoch++; routeBusy = false; route = null
+        routeLine?.let { map?.removePolyline(it) }; routeLine = null
+        navLabel?.text = "No active route"
+    }
+    private fun findRestrooms() {
+        val start = fresh() ?: run { status?.text = "Waiting for GPS to find restrooms"; return }
+        if (restroomBusy || paused) return
+        pendingRestrooms = false; restroomBusy = true
+        val token = generation
+        status?.text = "Looking for nearby mapped restrooms…"
+        thread {
+            val results = runCatching { navigation.restrooms(start) }.getOrNull()
+            activity.runOnUiThread {
+                if (token != generation || dialog?.isShowing != true) return@runOnUiThread
+                restroomBusy = false
+                if (results.isNullOrEmpty()) {
+                    status?.text = if (results == null) "Restroom service unavailable." else "No mapped restrooms found within 10 km."
+                    say(status?.text.toString()); return@runOnUiThread
+                }
+                val labels = results.map { String.format(Locale.US, "%s • %.1f mi straight-line • access: %s", it.name, it.meters / 1609.344, it.access) }.toTypedArray()
+                say("I found ${results.size} mapped restrooms. Access and opening hours are not verified.")
+                android.app.AlertDialog.Builder(activity).setTitle("Nearest mapped restrooms")
+                    .setItems(labels) { _, i ->
+                        val item = results[i]
+                        stopRoute(); target = item.point; targetName = item.name
+                        destination?.let { map?.removeMarker(it) }
+                        destination = map?.addMarker(MarkerOptions().position(item.point).title(item.name))
+                        requestRoute()
+                    }.setNegativeButton("Cancel", null).show()
+            }
+        }
+    }
+    private val reportTypes = arrayOf("Accident", "Road hazard", "Road closure", "Traffic jam", "Pothole", "Construction", "Incorrect speed limit")
+    private fun reportMenu() {
+        android.app.AlertDialog.Builder(activity).setTitle("Report a road issue • private device log")
+            .setItems(reportTypes) { _, i -> confirmReport(reportTypes[i]) }
+            .setNegativeButton("Cancel", null).show()
+    }
+    private fun confirmReport(type: String) {
+        val fix = fresh() ?: run { say("I need a current GPS fix to save a report."); return }
+        android.app.AlertDialog.Builder(activity).setTitle("Save $type report?")
+            .setMessage("This stores the report and GPS location on this phone only. It is not shared with other drivers or emergency services.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                val reports = runCatching { org.json.JSONArray(prefs.getString("reports", "[]")) }.getOrElse { org.json.JSONArray() }
+                val updated = org.json.JSONArray()
+                for (i in (reports.length() - 99).coerceAtLeast(0) until reports.length()) updated.put(reports.get(i))
+                updated.put(JSONObject().put("type",type).put("lat",fix.latitude).put("lon",fix.longitude).put("time",System.currentTimeMillis()))
+                prefs.edit().putString("reports",updated.toString()).apply()
+                map?.addMarker(MarkerOptions().position(LatLng(fix.latitude,fix.longitude)).title(type).snippet("Private report"))
+                say("Your private report was saved.")
+            }.show()
     }
     private fun lookup(force: Boolean) {
         if (!prefs.getBoolean("lookup", false) || busy || paused) return
@@ -270,7 +411,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
             } catch (_: Exception) { null }
             activity.runOnUiThread {
                 if (generation != token) return@runOnUiThread
-                busy = false; limit = answer; limitAt = SystemClock.elapsedRealtime(); limitFix = f
+                busy = false; limit = if (prefs.getBoolean("lookup", false)) answer else null; limitAt = SystemClock.elapsedRealtime(); limitFix = f
                 refresh()
             }
         }
@@ -287,10 +428,25 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
             text == "turn off speed warnings" -> { prefs.edit().putInt("warning",-1).apply(); say("Speed warnings are off.") }
             text == "turn on speed warnings" -> { prefs.edit().putInt("warning",5).apply(); say("Speed warnings are on at five miles per hour over the mapped limit.") }
             Regex("^warn me if i m (?:five|5) over$").matches(text) -> { prefs.edit().putInt("warning",5).apply(); say("I'll warn you at five miles per hour over the mapped limit while maps are open.") }
-            text in listOf("close maps","close map","stop navigation") -> { close(); say("Maps closed.") }
+            text in listOf("nearest restroom","find nearest restroom","find the nearest restroom","find a restroom","find a bathroom","nearest bathroom","where is the nearest restroom","find the nearest bathroom") -> {
+                pendingRestrooms = true; open(); findRestrooms()
+            }
+            text == "avoid highways" -> { avoidHighways = true; if (target != null) requestRoute() else say("I will prefer routes without highways.") }
+            text == "allow highways" -> { avoidHighways = false; if (target != null) requestRoute() else say("Highways are allowed.") }
+            text in listOf("how much longer","what is my eta","what s my eta") -> {
+                val current = route
+                say(if (current == null) "There is no active route." else "The original estimated trip time was ${(current.seconds / 60).roundToInt()} minutes. Live ETA is not available yet.")
+            }
+            text == "report road issue" || text == "report hazard" -> { open(); reportMenu() }
+            text.startsWith("report ") && reportTypes.any { it.equals(text.removePrefix("report "),true) } -> {
+                open(); confirmReport(reportTypes.first { it.equals(text.removePrefix("report "),true) })
+            }
+            text == "stop navigation" -> { pendingNavigate = false; stopRoute(); say("Navigation stopped.") }
+            text in listOf("close maps","close map") -> { close(); say("Maps closed.") }
             text.startsWith("find on map ") || text.startsWith("show me on map ") || text.startsWith("navigate to ") || text.startsWith("take me to ") -> {
                 val q = raw.replace(Regex("(?i)^(find on map|show me on map|navigate to|take me to)\\s+"),"").trim()
-                open(q); say("Searching the map for $q. Turn-by-turn navigation is not available in this preview.")
+                pendingNavigate = text.startsWith("navigate to ") || text.startsWith("take me to ")
+                open(q); say("Searching the map for $q.")
             }
             else -> return false
         }
@@ -299,7 +455,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     fun pause() {
         if (dialog?.isShowing != true || paused) return
         paused = true; manager.removeUpdates(listener); location = null; limit = null
-        generation++; busy = false; speedLabel?.removeCallbacks(ticker)
+        generation++; busy = false; routeEpoch++; routeBusy = false; restroomBusy = false; speedLabel?.removeCallbacks(ticker)
         view?.onPause(); view?.onStop()
     }
     fun resume() {
@@ -308,7 +464,8 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     }
     fun close() { dialog?.dismiss() }
     private fun closeResources() {
-        generation++; busy = false
+        generation++; busy = false; restroomBusy = false; pendingRestrooms = false; pendingNavigate = false
+        stopRoute(); target = null; navLabel = null
         manager.removeUpdates(listener); speedLabel?.removeCallbacks(ticker)
         if (!paused) { view?.onPause(); view?.onStop() }
         view?.onDestroy()
