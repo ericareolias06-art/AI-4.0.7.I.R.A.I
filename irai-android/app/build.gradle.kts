@@ -26,8 +26,8 @@ android {
         applicationId = "com.Iraitec"
         minSdk = 24
         targetSdk = 36
-        versionCode = 18 // Verify availability in Play Console before upload
-        versionName = "1.6.10"
+        versionCode = 19 // Verify unused in Play Console before upload
+        versionName = "1.7.0"
     }
 
     signingConfigs {
