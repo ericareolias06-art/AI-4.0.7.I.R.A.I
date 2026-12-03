@@ -42,6 +42,8 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     private var routeEpoch = 0
     private var progress = 0
     private var nextTurn = 0
+    private var announcedTurn = -1
+    private var searchEpoch = 0
     private var offRouteCount = 0
     private var lastRouteRequest = 0L
     private var avoidHighways = false
@@ -241,13 +243,14 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
         search?.setText(query)
         status?.text = "Searching…"
         val token = generation
+        val queryToken = ++searchEpoch
         thread {
             val result = try {
                 @Suppress("DEPRECATION")
                 Geocoder(activity, Locale.getDefault()).getFromLocationName(query, 1)?.firstOrNull()
             } catch (_: Exception) { null }
             activity.runOnUiThread {
-                if (token != generation || dialog?.isShowing != true) return@runOnUiThread
+                if (token != generation || queryToken != searchEpoch || dialog?.isShowing != true) return@runOnUiThread
                 if (result == null) { status?.text = "Place not found. Try a full address."; return@runOnUiThread }
                 follow = false
                 val point = LatLng(result.latitude, result.longitude)
@@ -280,8 +283,8 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
                 if (token != routeEpoch || session != generation || dialog?.isShowing != true) return@runOnUiThread
                 routeBusy = false
                 if (result == null) { navLabel?.text = "Route unavailable. Try again."; return@runOnUiThread }
-                routeLine?.let { map?.removePolyline(it) }
-                route = result; progress = 0; nextTurn = 0; offRouteCount = 0
+                routeLine?.let { map?.removeAnnotation(it) }
+                route = result; progress = 0; nextTurn = 0; announcedTurn = -1; offRouteCount = 0
                 routeLine = map?.addPolyline(org.maplibre.android.annotations.PolylineOptions()
                     .addAll(result.points).color(Color.rgb(94, 150, 255)).width(6f))
                 follow = true
@@ -317,11 +320,11 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
         val turn = active.turns.getOrNull(nextTurn) ?: return
         val remaining = IraiNavigation.distance(fix, points[turn.index])
         navLabel?.text = "${turn.instruction}\n${(remaining / 0.3048).roundToInt()} ft away"
-        if (remaining < 75f) { nextTurn++; say(turn.instruction) }
+        if (remaining < 100f && announcedTurn != nextTurn) { announcedTurn = nextTurn; say(turn.instruction) }
     }
     private fun stopRoute() {
         routeEpoch++; routeBusy = false; route = null
-        routeLine?.let { map?.removePolyline(it) }; routeLine = null
+        routeLine?.let { map?.removeAnnotation(it) }; routeLine = null
         navLabel?.text = "No active route"
     }
     private fun findRestrooms() {
@@ -437,7 +440,8 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
                 val current = route
                 say(if (current == null) "There is no active route." else "The original estimated trip time was ${(current.seconds / 60).roundToInt()} minutes. Live ETA is not available yet.")
             }
-            text == "report road issue" || text == "report hazard" -> { open(); reportMenu() }
+            text == "report road issue" -> { open(); reportMenu() }
+            text == "report hazard" -> { open(); confirmReport("Road hazard") }
             text.startsWith("report ") && reportTypes.any { it.equals(text.removePrefix("report "),true) } -> {
                 open(); confirmReport(reportTypes.first { it.equals(text.removePrefix("report "),true) })
             }
