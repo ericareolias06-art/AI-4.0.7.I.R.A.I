@@ -41,6 +41,13 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     private var routeBusy = false
     private var routeEpoch = 0
     private var progress = 0
+    private var routeMeters = DoubleArray(0)
+    private var traveledMeters = 0.0
+    private var offlineRoute = false
+    private var styleReady = false
+    private var pendingRestore = false
+    private var lastCameraAt = 0L
+    private var lastOffRouteNotice = 0L
     private var nextTurn = 0
     private var announcedTurn = -1
     private var searchEpoch = 0
@@ -78,12 +85,15 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
             map?.let { m ->
                 if (marker == null) marker = m.addMarker(MarkerOptions().position(point).title("You"))
                 else marker?.position = point
-                if (follow) m.moveCamera(CameraUpdateFactory.newLatLngZoom(point, 16.0))
+                if (follow && SystemClock.elapsedRealtime() - lastCameraAt >= 2000L) {
+                    lastCameraAt = SystemClock.elapsedRealtime()
+                    m.moveCamera(CameraUpdateFactory.newLatLngZoom(point, 16.0))
+                }
             }
             refresh()
             lookup(false)
             if (pendingRestrooms) findRestrooms()
-            if (pendingNavigate && target != null) requestRoute()
+            if (pendingNavigate && target != null && styleReady) requestRoute()
             updateNavigation(fix)
         }
         override fun onProviderEnabled(provider: String) {}
@@ -123,7 +133,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     fun open(query: String = "") {
         if (query.isNotBlank()) pendingSearch = query
         if (dialog?.isShowing == true) {
-            if (query.isNotBlank() && map != null) find(query)
+            if (query.isNotBlank() && styleReady) find(query)
             return
         }
         try {
@@ -181,7 +191,12 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
             actions.addView(button("Restrooms") { pendingRestrooms = true; findRestrooms() }, LinearLayout.LayoutParams(0, -2, 1f))
             actions.addView(button("Report") { reportMenu() }, LinearLayout.LayoutParams(0, -2, 1f))
             panel.addView(actions)
-            panel.addView(button("Stop route") { pendingNavigate = false; stopRoute() })
+            val extra = LinearLayout(activity)
+            extra.addView(button("Save route") { saveRoute() }, LinearLayout.LayoutParams(0, -2, 1f))
+            extra.addView(button("Saved route") { restoreRoute() }, LinearLayout.LayoutParams(0, -2, 1f))
+            extra.addView(button("Stop route") { pendingNavigate = false; stopRoute() }, LinearLayout.LayoutParams(0, -2, 1f))
+            panel.addView(extra)
+            panel.addView(button("Private reports") { showReports() })
             panel.addView(label("Online route and restroom requests send location to map services. Reports stay on this phone.", 12f))
             val online = CheckBox(activity).apply {
                 text = "Online speed limits (test service; sends GPS)"
@@ -205,6 +220,8 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
                 map = m
                 m.setStyle("https://tiles.openfreemap.org/styles/liberty") {
                     if (view === mv) {
+                        styleReady = true
+                        if (pendingRestore) restoreRoute()
                         fresh()?.let { f ->
                             val point = LatLng(f.latitude,f.longitude)
                             marker = m.addMarker(MarkerOptions().position(point).title("You"))
@@ -239,7 +256,9 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     }
     private fun find(query: String) {
         if (query.isBlank()) return
+        if (!styleReady) { pendingSearch = query; return }
         pendingSearch = ""
+        pendingNavigate = pendingNavigate && query.isNotBlank()
         search?.setText(query)
         status?.text = "Searching…"
         val token = generation
@@ -269,6 +288,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     private fun requestRoute() {
         val end = target ?: run { status?.text = "Search for a destination first."; return }
         val start = fresh() ?: run { pendingNavigate = true; navLabel?.text = "Waiting for GPS"; return }
+        if (!styleReady) { pendingNavigate = true; return }
         if (routeBusy || paused) return
         pendingNavigate = false
         routeBusy = true
@@ -284,46 +304,112 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
                 routeBusy = false
                 if (result == null) { navLabel?.text = "Route unavailable. Try again."; return@runOnUiThread }
                 routeLine?.let { map?.removeAnnotation(it) }
-                route = result; progress = 0; nextTurn = 0; announcedTurn = -1; offRouteCount = 0
-                routeLine = map?.addPolyline(org.maplibre.android.annotations.PolylineOptions()
-                    .addAll(result.points).color(Color.rgb(94, 150, 255)).width(6f))
+                installRoute(result, false)
+                /* route display handled by installRoute */
                 follow = true
                 navLabel?.text = String.format(Locale.US, "%.1f mi • %d min", result.miles, (result.seconds / 60).roundToInt())
                 say("Route to $targetName is ready. Estimated travel time is ${(result.seconds / 60).roundToInt()} minutes.")
             }
         }
     }
+    private fun installRoute(result: IraiNavigation.Route, offline: Boolean) {
+        routeLine?.let { map?.removeAnnotation(it) }
+        route = result; offlineRoute = offline
+        routeMeters = IraiNavigation.cumulativeMeters(result.points)
+        traveledMeters = 0.0; progress = 0; nextTurn = 0; announcedTurn = -1; offRouteCount = 0
+        routeLine = map?.addPolyline(org.maplibre.android.annotations.PolylineOptions()
+            .addAll(result.points).color(Color.rgb(94, 150, 255)).width(6f))
+        follow = true
+    }
+    private fun remainingMinutes(): Int? {
+        val active = route ?: return null
+        val total = routeMeters.lastOrNull()?.takeIf { it > 0 } ?: return null
+        return (active.seconds * (1.0 - traveledMeters / total).coerceIn(0.0,1.0) / 60.0)
+            .roundToInt().coerceAtLeast(0)
+    }
     private fun updateNavigation(fix: Location) {
         val active = route ?: return
         if (fresh() == null || routeBusy) return
         val points = active.points
-        val first = (progress - 5).coerceAtLeast(0)
-        val last = (progress + 250).coerceAtMost(points.lastIndex)
-        var closest = progress
-        var distance = Float.MAX_VALUE
+        val first = (progress - 8).coerceAtLeast(0)
+        val last = (progress + 250).coerceAtMost(points.lastIndex - 1)
+        var closest = progress.coerceAtMost(points.lastIndex - 1)
+        var distance = Double.MAX_VALUE
+        var fraction = 0.0
         for (i in first..last) {
-            val d = IraiNavigation.distance(fix, points[i])
-            if (d < distance) { distance = d; closest = i }
+            val match = IraiNavigation.segmentFraction(fix, points[i], points[i+1])
+            if (match.second < distance) { distance = match.second; closest = i; fraction = match.first }
         }
-        if (distance > 120f) {
+        if (distance > 100.0) {
             offRouteCount++
-            if (offRouteCount >= 3 && SystemClock.elapsedRealtime() - lastRouteRequest > 30_000) requestRoute()
+            if (offRouteCount >= 3) {
+                navLabel?.text = if (offlineRoute) "Off saved route • reconnect to recalculate" else "Off route • recalculating when available"
+                val now = SystemClock.elapsedRealtime()
+                if (!offlineRoute && now - lastRouteRequest > 30_000) requestRoute()
+                if (offlineRoute && (lastOffRouteNotice == 0L || now - lastOffRouteNotice > 60_000)) {
+                    lastOffRouteNotice = now
+                    say("You are off the saved route. Reconnect for a new route.")
+                }
+            }
             return
         }
         offRouteCount = 0
         progress = maxOf(progress, closest)
-        if (progress >= points.lastIndex - 2 && IraiNavigation.distance(fix, points.last()) < 35f) {
+        traveledMeters = maxOf(traveledMeters, routeMeters[closest] + fraction * (routeMeters[closest+1]-routeMeters[closest]))
+        val total = routeMeters.last()
+        if (total - traveledMeters < 35 && IraiNavigation.distance(fix, points.last()) < 35f) {
             say("You are near your destination. Check your surroundings.")
             stopRoute(); return
         }
-        while (nextTurn < active.turns.size && active.turns[nextTurn].index < progress - 2) nextTurn++
-        val turn = active.turns.getOrNull(nextTurn) ?: return
-        val remaining = IraiNavigation.distance(fix, points[turn.index])
-        navLabel?.text = "${turn.instruction}\n${(remaining / 0.3048).roundToInt()} ft away"
-        if (remaining < 100f && announcedTurn != nextTurn) { announcedTurn = nextTurn; say(turn.instruction) }
+        while (nextTurn < active.turns.size && routeMeters[active.turns[nextTurn].index] < traveledMeters - 30) nextTurn++
+        val turn = active.turns.getOrNull(nextTurn)
+        val trip = String.format(Locale.US, "%.1f mi left • ~%d min%s", (total-traveledMeters).coerceAtLeast(0.0)/1609.344, remainingMinutes() ?: 0, if (offlineRoute) " • saved" else "")
+        if (turn == null) { navLabel?.text = trip; return }
+        val remaining = (routeMeters[turn.index] - traveledMeters).coerceAtLeast(0.0)
+        navLabel?.text = "${turn.instruction}\n${(remaining / 0.3048).roundToInt()} ft • $trip"
+        val lead = (fix.speed * 8.0).coerceIn(70.0,250.0)
+        if (remaining < lead && announcedTurn != nextTurn) { announcedTurn = nextTurn; say(turn.instruction) }
+    }
+    private fun saveRoute() {
+        val active = route ?: run { say("Calculate a route first."); return }
+        if (active.points.size > 100000) { say("This route is too large to save."); return }
+        val saved = IraiNavigation.encodeSaved(active, targetName)
+        if (saved.length > 8_000_000) { say("This route is too large to save."); return }
+        prefs.edit().putString("saved_route", saved).apply()
+        say("Route saved on this phone. You can follow it without new routing requests. Map coverage may be unavailable offline.")
+    }
+    private fun restoreRoute() {
+        val saved = prefs.getString("saved_route",null) ?: run { say("No route has been saved."); return }
+        if (!styleReady) {
+            pendingRestore = true
+            open()
+            return
+        }
+        pendingRestore = false
+        val data = runCatching { IraiNavigation.decodeSaved(saved) }.getOrNull()
+            ?: run { say("The saved route could not be read."); return }
+        stopRoute()
+        targetName = data.first; target = data.second.points.last()
+        installRoute(data.second, true)
+        navLabel?.text = "Saved route • GPS guidance only; reconnect for rerouting"
+        say("Saved route loaded. Start near its original beginning. Offline rerouting is unavailable.")
+    }
+    private fun showReports() {
+        val entries = runCatching { org.json.JSONArray(prefs.getString("reports","[]")) }.getOrElse { org.json.JSONArray() }
+        val labels = (0 until entries.length()).reversed().map { i ->
+            val item = entries.getJSONObject(i)
+            item.optString("type") + " • " + java.text.DateFormat.getDateTimeInstance().format(java.util.Date(item.optLong("time")))
+        }.toTypedArray()
+        android.app.AlertDialog.Builder(activity).setTitle("Private reports")
+            .setItems(labels) { _, _ -> }
+            .setNeutralButton("Clear all") { _, _ ->
+                android.app.AlertDialog.Builder(activity).setMessage("Delete all private reports?")
+                    .setPositiveButton("Delete") { _, _ -> prefs.edit().remove("reports").apply() }
+                    .setNegativeButton("Cancel",null).show()
+            }.setPositiveButton("Close",null).show()
     }
     private fun stopRoute() {
-        routeEpoch++; routeBusy = false; route = null
+        routeEpoch++; routeBusy = false; route = null; offlineRoute = false; routeMeters = DoubleArray(0); traveledMeters = 0.0
         routeLine?.let { map?.removeAnnotation(it) }; routeLine = null
         navLabel?.text = "No active route"
     }
@@ -434,15 +520,18 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
             text in listOf("nearest restroom","find nearest restroom","find the nearest restroom","find a restroom","find a bathroom","nearest bathroom","where is the nearest restroom","find the nearest bathroom") -> {
                 pendingRestrooms = true; open(); findRestrooms()
             }
+            text in listOf("save route","save this route","save route offline") -> saveRoute()
+            text in listOf("open saved route","load saved route","resume saved route") -> { open(); restoreRoute() }
+            text == "delete saved route" -> { prefs.edit().remove("saved_route").apply(); say("Saved route deleted.") }
             text == "avoid highways" -> { avoidHighways = true; if (target != null) requestRoute() else say("I will prefer routes without highways.") }
             text == "allow highways" -> { avoidHighways = false; if (target != null) requestRoute() else say("Highways are allowed.") }
             text in listOf("how much longer","what is my eta","what s my eta") -> {
                 val current = route
-                say(if (current == null) "There is no active route." else "The original estimated trip time was ${(current.seconds / 60).roundToInt()} minutes. Live ETA is not available yet.")
+                say(if (current == null) "There is no active route." else if (fresh() == null) "Waiting for GPS to update your estimate." else "Approximately ${remainingMinutes() ?: 0} minutes remaining, without live traffic.")
             }
             text == "report road issue" -> { open(); reportMenu() }
             text == "report hazard" -> { open(); confirmReport("Road hazard") }
-            text.startsWith("report ") && reportTypes.any { it.equals(text.removePrefix("report "),true) } -> {
+            text.startsWith("report ") && reportTypes.any { it.equals(text.removePrefix("report ").removePrefix("an ").removePrefix("a "),true) } -> {
                 open(); confirmReport(reportTypes.first { it.equals(text.removePrefix("report "),true) })
             }
             text == "stop navigation" -> { pendingNavigate = false; stopRoute(); say("Navigation stopped.") }
@@ -475,6 +564,6 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
         view?.onDestroy()
         view = null; map = null; marker = null; destination = null; location = null; limit = null
         speedLabel = null; limitLabel = null; status = null; search = null; dialog = null
-        paused = false; follow = true; pendingSearch = ""
+        paused = false; follow = true; pendingSearch = ""; styleReady = false; pendingRestore = false
     }
 }
