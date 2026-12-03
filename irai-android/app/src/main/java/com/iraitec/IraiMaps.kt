@@ -78,6 +78,15 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     private var status: TextView? = null
     private var search: EditText? = null
     private var pendingSearch = ""
+    private var guidanceMuted = false
+    private var navigationPaused = false
+    private var pendingReport: Pair<String, Location>? = null
+    private var pendingReportAt = 0L
+    private var reportDialog: android.app.AlertDialog? = null
+    private var pendingPlaces: List<IraiNavigation.Restroom> = emptyList()
+    private var placesAt = 0L
+    private var placesDialog: android.app.AlertDialog? = null
+    private var desiredZoom = 16.0
     private val listener = object : LocationListener {
         override fun onLocationChanged(fix: Location) {
             location = fix
@@ -87,7 +96,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
                 else marker?.position = point
                 if (follow && SystemClock.elapsedRealtime() - lastCameraAt >= 2000L) {
                     lastCameraAt = SystemClock.elapsedRealtime()
-                    m.moveCamera(CameraUpdateFactory.newLatLngZoom(point, 16.0))
+                    m.moveCamera(CameraUpdateFactory.newLatLngZoom(point, desiredZoom))
                 }
             }
             refresh()
@@ -225,7 +234,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
                         fresh()?.let { f ->
                             val point = LatLng(f.latitude,f.longitude)
                             marker = m.addMarker(MarkerOptions().position(point).title("You"))
-                            m.moveCamera(CameraUpdateFactory.newLatLngZoom(point,16.0))
+                            m.moveCamera(CameraUpdateFactory.newLatLngZoom(point,desiredZoom))
                         }
                         if (pendingSearch.isNotBlank()) find(pendingSearch)
                     }
@@ -314,7 +323,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     }
     private fun installRoute(result: IraiNavigation.Route, offline: Boolean) {
         routeLine?.let { map?.removeAnnotation(it) }
-        route = result; offlineRoute = offline
+        route = result; offlineRoute = offline; navigationPaused = false
         routeMeters = IraiNavigation.cumulativeMeters(result.points)
         traveledMeters = 0.0; progress = 0; nextTurn = 0; announcedTurn = -1; offRouteCount = 0
         routeLine = map?.addPolyline(org.maplibre.android.annotations.PolylineOptions()
@@ -329,7 +338,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     }
     private fun updateNavigation(fix: Location) {
         val active = route ?: return
-        if (fresh() == null || routeBusy) return
+        if (fresh() == null || routeBusy || navigationPaused) return
         val points = active.points
         val first = (progress - 8).coerceAtLeast(0)
         val last = (progress + 250).coerceAtMost(points.lastIndex - 1)
@@ -348,7 +357,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
                 if (!offlineRoute && now - lastRouteRequest > 30_000) requestRoute()
                 if (offlineRoute && (lastOffRouteNotice == 0L || now - lastOffRouteNotice > 60_000)) {
                     lastOffRouteNotice = now
-                    say("You are off the saved route. Reconnect for a new route.")
+                    if (!guidanceMuted) say("You are off the saved route. Reconnect for a new route.")
                 }
             }
             return
@@ -368,7 +377,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
         val remaining = (routeMeters[turn.index] - traveledMeters).coerceAtLeast(0.0)
         navLabel?.text = "${turn.instruction}\n${(remaining / 0.3048).roundToInt()} ft • $trip"
         val lead = (fix.speed * 8.0).coerceIn(70.0,250.0)
-        if (remaining < lead && announcedTurn != nextTurn) { announcedTurn = nextTurn; say(turn.instruction) }
+        if (remaining < lead && announcedTurn != nextTurn) { announcedTurn = nextTurn; if (!guidanceMuted) say(turn.instruction) }
     }
     private fun saveRoute() {
         val active = route ?: run { say("Calculate a route first."); return }
@@ -430,14 +439,11 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
                 }
                 val labels = results.map { String.format(Locale.US, "%s • %.1f mi straight-line • access: %s", it.name, it.meters / 1609.344, it.access) }.toTypedArray()
                 say("I found ${results.size} mapped restrooms. Access and opening hours are not verified.")
-                android.app.AlertDialog.Builder(activity).setTitle("Nearest mapped restrooms")
-                    .setItems(labels) { _, i ->
-                        val item = results[i]
-                        stopRoute(); target = item.point; targetName = item.name
-                        destination?.let { map?.removeMarker(it) }
-                        destination = map?.addMarker(MarkerOptions().position(item.point).title(item.name))
-                        requestRoute()
-                    }.setNegativeButton("Cancel", null).show()
+                pendingPlaces = results; placesAt = SystemClock.elapsedRealtime()
+                placesDialog?.dismiss()
+                placesDialog = android.app.AlertDialog.Builder(activity).setTitle("Nearest mapped restrooms")
+                    .setItems(labels) { _, i -> selectPlace(i) }
+                    .setNegativeButton("Cancel") { _, _ -> pendingPlaces = emptyList() }.show()
             }
         }
     }
@@ -447,20 +453,65 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
             .setItems(reportTypes) { _, i -> confirmReport(reportTypes[i]) }
             .setNegativeButton("Cancel", null).show()
     }
+    private fun selectPlace(index: Int) {
+        val item = pendingPlaces.getOrNull(index) ?: run { say("That result is unavailable."); return }
+        pendingPlaces = emptyList(); placesDialog?.dismiss(); placesDialog = null
+        stopRoute(); target = item.point; targetName = item.name
+        destination?.let { map?.removeMarker(it) }
+        destination = map?.addMarker(MarkerOptions().position(item.point).title(item.name))
+        requestRoute()
+    }
     private fun confirmReport(type: String) {
         val fix = fresh() ?: run { say("I need a current GPS fix to save a report."); return }
-        android.app.AlertDialog.Builder(activity).setTitle("Save $type report?")
-            .setMessage("This stores the report and GPS location on this phone only. It is not shared with other drivers or emergency services.")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Save") { _, _ ->
-                val reports = runCatching { org.json.JSONArray(prefs.getString("reports", "[]")) }.getOrElse { org.json.JSONArray() }
-                val updated = org.json.JSONArray()
-                for (i in (reports.length() - 99).coerceAtLeast(0) until reports.length()) updated.put(reports.get(i))
-                updated.put(JSONObject().put("type",type).put("lat",fix.latitude).put("lon",fix.longitude).put("time",System.currentTimeMillis()))
-                prefs.edit().putString("reports",updated.toString()).apply()
-                map?.addMarker(MarkerOptions().position(LatLng(fix.latitude,fix.longitude)).title(type).snippet("Private report"))
-                say("Your private report was saved.")
-            }.show()
+        reportDialog?.dismiss()
+        pendingReport = type to Location(fix); pendingReportAt = SystemClock.elapsedRealtime()
+        reportDialog = android.app.AlertDialog.Builder(activity).setTitle("Save $type report?")
+            .setMessage("This stores the report and GPS location on this phone only. Say confirm report or cancel report. It is not shared with other drivers or emergency services.")
+            .setNegativeButton("Cancel") { _, _ -> pendingReport = null }
+            .setPositiveButton("Save") { _, _ -> savePendingReport() }.show()
+        say("Save a private $type report? Say confirm report or cancel report.")
+    }
+    private fun savePendingReport() {
+        val pending = pendingReport
+        pendingReport = null; reportDialog?.dismiss(); reportDialog = null
+        if (pending == null || SystemClock.elapsedRealtime()-pendingReportAt > 60_000) {
+            say("The report expired. Please report it again."); return
+        }
+        val (type, fix) = pending
+        val reports = runCatching { org.json.JSONArray(prefs.getString("reports", "[]")) }.getOrElse { org.json.JSONArray() }
+        val updated = org.json.JSONArray()
+        for (i in (reports.length() - 99).coerceAtLeast(0) until reports.length()) updated.put(reports.get(i))
+        updated.put(JSONObject().put("type",type).put("lat",fix.latitude).put("lon",fix.longitude).put("time",System.currentTimeMillis()))
+        prefs.edit().putString("reports",updated.toString()).apply()
+        map?.addMarker(MarkerOptions().position(LatLng(fix.latitude,fix.longitude)).title(type).snippet("Private report"))
+        say("Your private report was saved.")
+    }
+    private fun savePlace(key: String) {
+        val f = fresh() ?: run { say("I need a current GPS fix. Open maps and try again."); return }
+        prefs.edit().putString("place_"+key, JSONObject().put("lat",f.latitude).put("lon",f.longitude).toString()).apply()
+        say("Your current location is saved as $key on this phone.")
+    }
+    private fun goToPlace(key: String) {
+        val j = runCatching { JSONObject(prefs.getString("place_"+key, null) ?: "") }.getOrNull()
+        if (j == null) { say("No $key location saved. Say save my current location as $key when you are there."); return }
+        open()
+        stopRoute(); pendingSearch = ""; searchEpoch++
+        target = LatLng(j.getDouble("lat"),j.getDouble("lon")); targetName = key
+        pendingNavigate = true
+        requestRoute()
+    }
+    private fun whereAmI() {
+        val f = fresh() ?: run { say("Open maps and wait for a GPS fix."); return }
+        val session = generation
+        thread {
+            val address = runCatching {
+                @Suppress("DEPRECATION")
+                Geocoder(activity,Locale.getDefault()).getFromLocation(f.latitude,f.longitude,1)?.firstOrNull()?.getAddressLine(0)
+            }.getOrNull()
+            activity.runOnUiThread {
+                if (session == generation) say(address?.let { "You are near $it." } ?: String.format(Locale.US,"Your approximate coordinates are %.4f latitude, %.4f longitude.",f.latitude,f.longitude))
+            }
+        }
     }
     private fun lookup(force: Boolean) {
         if (!prefs.getBoolean("lookup", false) || busy || paused) return
@@ -506,40 +557,92 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
         }
     }
     fun handle(text: String, raw: String): Boolean {
+        val cmd = text.removePrefix("please ").removePrefix("can you ").removePrefix("could you ").removeSuffix(" please").trim()
+        val active = dialog?.isShowing == true
+        val restroom = Regex("""^(?:(?:find|show me|locate|take me to|navigate to|where is|where s) (?:the |a )?)?(?:nearest |closest |nearby )?(?:rest ?rooms?|bath ?rooms?|public toilets?|toilets?|rest stops?)(?: near me| nearby)?$""")
+        val nav = Regex("""^(?:navigate to|take me to|drive to|directions to|get directions to|give me directions to|route to|find a route to|how do i get to) (.+)$""")
+        val searchCommand = Regex("""^(?:find on map|show me on map|search maps for|search the map for|find on the map) (.+)$""")
+        val warning = Regex("""^(?:warn me if i m|warn me when i m|warn me if i am|set speed warning to) (\\d+|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty)(?: miles per hour| mph)?(?: over)?$""")
+        val number = mapOf("one" to 1,"two" to 2,"three" to 3,"four" to 4,"five" to 5,"six" to 6,"seven" to 7,"eight" to 8,"nine" to 9,"ten" to 10,"fifteen" to 15,"twenty" to 20)
+        val reportName = cmd.removePrefix("report ").removePrefix("an ").removePrefix("a ")
+        val reportType = when(reportName) {
+            "crash","car crash","wreck" -> "Accident"
+            "hazard","debris","object in road" -> "Road hazard"
+            "closed road","road closed" -> "Road closure"
+            "traffic","congestion" -> "Traffic jam"
+            "wrong speed limit" -> "Incorrect speed limit"
+            else -> reportTypes.firstOrNull { it.equals(reportName,true) }
+        }
         when {
-            text in listOf("open maps","open map","show map","show maps","irai maps","maps") -> { open(); say("Opening Irai Maps.") }
-            text in listOf("how fast am i going","what is my speed","what s my speed") -> {
-                say(mph()?.let { "Your GPS speed is $it miles per hour." } ?: "Open Irai Maps and wait for a GPS fix.")
+            cmd in listOf("open maps","open map","show map","show maps","irai maps","maps","open navigation","start maps","open irai maps","show my map") -> { open(); say("Opening Irai Maps.") }
+            cmd in listOf("how fast am i going","what is my speed","what s my speed","how fast am i driving","current speed","tell me my speed") -> say(mph()?.let { "Your GPS speed is $it miles per hour." } ?: "Open Irai Maps and wait for a GPS fix.")
+            cmd in listOf("what is the speed limit","what s the speed limit","speed limit","tell me the speed limit","what is the posted speed limit") -> say(validLimit()?.let { "The mapped speed limit is $it miles per hour. Follow the posted signs." } ?: "I don't have a reliable mapped speed limit. Check the posted signs.")
+            cmd in listOf("am i speeding","am i going too fast","how much am i over") -> {
+                val speed = mph(); val limit = validLimit()
+                say(if (speed == null || limit == null) "I need a reliable GPS speed and mapped limit." else if (speed > limit) "You are approximately ${speed-limit} miles per hour over the mapped limit. Follow the posted signs." else "You are not above the mapped limit. Follow the posted signs.")
             }
-            text in listOf("what is the speed limit","what s the speed limit","speed limit") -> {
-                say(validLimit()?.let { "The mapped speed limit is $it miles per hour. Follow the posted signs." } ?: "I don't have a reliable mapped speed limit. Check the posted signs.")
+            cmd in listOf("turn off speed warnings","disable speed warnings","mute speed alerts") -> { prefs.edit().putInt("warning",-1).apply(); say("Speed warnings are off.") }
+            cmd in listOf("turn on speed warnings","enable speed warnings","unmute speed alerts") -> { prefs.edit().putInt("warning",5).apply(); say("Speed warnings are on at five miles per hour over the mapped limit.") }
+            warning.matches(cmd) -> {
+                val word = warning.matchEntire(cmd)!!.groupValues[1]
+                val n = word.toIntOrNull() ?: number[word] ?: 5
+                if (n !in 0..30) say("Choose a warning threshold between zero and thirty miles per hour.")
+                else { prefs.edit().putInt("warning",n).apply(); say("Speed warning threshold set to $n miles per hour over the mapped limit.") }
             }
-            text == "turn off speed warnings" -> { prefs.edit().putInt("warning",-1).apply(); say("Speed warnings are off.") }
-            text == "turn on speed warnings" -> { prefs.edit().putInt("warning",5).apply(); say("Speed warnings are on at five miles per hour over the mapped limit.") }
-            Regex("^warn me if i m (?:five|5) over$").matches(text) -> { prefs.edit().putInt("warning",5).apply(); say("I'll warn you at five miles per hour over the mapped limit while maps are open.") }
-            text in listOf("nearest restroom","find nearest restroom","find the nearest restroom","find a restroom","find a bathroom","nearest bathroom","where is the nearest restroom","find the nearest bathroom") -> {
-                pendingRestrooms = true; open(); findRestrooms()
+            restroom.matches(cmd) || cmd in listOf("i need a bathroom","i need a restroom","i need to use the bathroom","i need to use the restroom","bathroom break","find me a bathroom","find me a restroom") -> { pendingRestrooms = true; open(); findRestrooms() }
+            active && pendingPlaces.isNotEmpty() && SystemClock.elapsedRealtime()-placesAt < 120_000 && (cmd in listOf("closest one","nearest one","take me to the closest one","choose the closest","first one","navigate to the first one") || Regex("""^(?:choose|select|option|take me to option) (?:[1-9]|10|one|two|three|four|five|six|seven|eight|nine|ten)$""").matches(cmd)) -> {
+                val word = cmd.substringAfterLast(" ")
+                selectPlace(if (cmd.endsWith("one") && cmd !in listOf("option one","choose one","select one","take me to option one")) 0 else (word.toIntOrNull() ?: number[word] ?: 1)-1)
             }
-            text in listOf("save route","save this route","save route offline") -> saveRoute()
-            text in listOf("open saved route","load saved route","resume saved route") -> { open(); restoreRoute() }
-            text == "delete saved route" -> { prefs.edit().remove("saved_route").apply(); say("Saved route deleted.") }
-            text == "avoid highways" -> { avoidHighways = true; if (target != null) requestRoute() else say("I will prefer routes without highways.") }
-            text == "allow highways" -> { avoidHighways = false; if (target != null) requestRoute() else say("Highways are allowed.") }
-            text in listOf("how much longer","what is my eta","what s my eta") -> {
-                val current = route
-                say(if (current == null) "There is no active route." else if (fresh() == null) "Waiting for GPS to update your estimate." else "Approximately ${remainingMinutes() ?: 0} minutes remaining, without live traffic.")
+            active && cmd in listOf("cancel restroom search","cancel map results") -> { pendingPlaces = emptyList(); pendingRestrooms = false; placesDialog?.dismiss(); say("Restroom selection cancelled.") }
+            cmd in listOf("save route","save this route","save route offline","download this route") -> saveRoute()
+            cmd in listOf("open saved route","load saved route","resume saved route","follow saved route") -> { open(); restoreRoute() }
+            cmd == "delete saved route" -> { prefs.edit().remove("saved_route").apply(); say("Saved route deleted.") }
+            cmd in listOf("avoid highways","avoid freeways","no highways","stay off highways","avoid the highway") -> { avoidHighways = true; if (target != null) { routeEpoch++; routeBusy = false; requestRoute() } else say("I will prefer routes without highways.") }
+            cmd in listOf("allow highways","use highways","use freeways") -> { avoidHighways = false; if (target != null) { routeEpoch++; routeBusy = false; requestRoute() } else say("Highways are allowed.") }
+            cmd in listOf("how much longer","what is my eta","what s my eta","when will i arrive","how long until we get there","how many minutes left","what time will i arrive") -> {
+                val minutes = remainingMinutes()
+                say(if (minutes == null) "There is no active route." else if (fresh() == null || offRouteCount >= 3) "I cannot update your estimate until I have reliable route progress." else "Approximately $minutes minutes remaining, without live traffic. Estimated arrival is " + java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(System.currentTimeMillis()+minutes*60000L)))
             }
-            text == "report road issue" -> { open(); reportMenu() }
-            text == "report hazard" -> { open(); confirmReport("Road hazard") }
-            text.startsWith("report ") && reportTypes.any { it.equals(text.removePrefix("report ").removePrefix("an ").removePrefix("a "),true) } -> {
-                open(); confirmReport(reportTypes.first { it.equals(text.removePrefix("report "),true) })
+            cmd in listOf("how far away","how far to my destination","how many miles left","remaining distance","how much further","how far until we get there") -> {
+                val total = routeMeters.lastOrNull()
+                say(if (total == null || fresh() == null || offRouteCount >= 3) "No reliable remaining distance is available." else String.format(Locale.US,"Approximately %.1f miles remaining.",(total-traveledMeters).coerceAtLeast(0.0)/1609.344))
             }
-            text == "stop navigation" -> { pendingNavigate = false; stopRoute(); say("Navigation stopped.") }
-            text in listOf("close maps","close map") -> { close(); say("Maps closed.") }
-            text.startsWith("find on map ") || text.startsWith("show me on map ") || text.startsWith("navigate to ") || text.startsWith("take me to ") -> {
-                val q = raw.replace(Regex("(?i)^(find on map|show me on map|navigate to|take me to)\\s+"),"").trim()
-                pendingNavigate = text.startsWith("navigate to ") || text.startsWith("take me to ")
-                open(q); say("Searching the map for $q.")
+            active && cmd in listOf("repeat directions","repeat last direction","what is my next turn","what s my next turn","next turn","where do i turn","repeat navigation") -> say(route?.turns?.getOrNull(nextTurn)?.instruction ?: "No upcoming direction is available.")
+            active && cmd in listOf("mute navigation","mute directions","turn off voice directions","silence navigation") -> { guidanceMuted = true; say("Automatic turn guidance muted.") }
+            active && cmd in listOf("unmute navigation","unmute directions","turn on voice directions","enable spoken directions") -> { guidanceMuted = false; say("Automatic turn guidance enabled.") }
+            active && cmd in listOf("pause navigation","pause route","pause directions") -> { navigationPaused = true; navLabel?.text = "Navigation paused"; say("Navigation paused.") }
+            active && cmd in listOf("resume navigation","resume route","continue navigation","continue directions") -> { navigationPaused = false; if (target != null && !offlineRoute) requestRoute() else say("Navigation resumed.") }
+            active && cmd in listOf("recalculate route","reroute","find a new route","refresh route") -> { navigationPaused = false; routeEpoch++; routeBusy = false; requestRoute() }
+            active && cmd in listOf("zoom in","zoom out","zoom map in","zoom map out") -> {
+                follow = false
+                map?.let { m -> m.animateCamera(if (cmd.endsWith("in")) CameraUpdateFactory.zoomIn() else CameraUpdateFactory.zoomOut()) }
+                say("Map zoom adjusted.")
+            }
+            cmd in listOf("center map","recenter map","show my location","follow my location","center on me") -> {
+                open(); follow = true
+                fresh()?.let { map?.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(it.latitude,it.longitude),desiredZoom)) }
+            }
+            cmd in listOf("where am i","what is my location","what s my location","what road am i on","what street am i on") -> whereAmI()
+            cmd in listOf("save my current location as home","save my home location","save home here") -> savePlace("home")
+            cmd in listOf("save my current location as work","save my work location","save work here") -> savePlace("work")
+            cmd in listOf("remember where i parked","save parking spot","save my parking location","i parked here") -> savePlace("parking")
+            cmd in listOf("take me home","navigate home","drive home","directions home","navigate to home") -> goToPlace("home")
+            cmd in listOf("take me to work","navigate to work","drive to work","directions to work") -> goToPlace("work")
+            cmd in listOf("where did i park","find my car","take me to my car","find my parking spot") -> goToPlace("parking")
+            cmd in listOf("show my reports","show road reports","show private reports") -> { open(); showReports() }
+            cmd == "confirm report" -> savePendingReport()
+            cmd == "cancel report" -> { pendingReport = null; reportDialog?.dismiss(); reportDialog = null; say("Report cancelled.") }
+            cmd == "report road issue" -> { open(); reportMenu() }
+            cmd.startsWith("report ") && reportType != null -> { open(); confirmReport(reportType) }
+            cmd in listOf("stop navigation","cancel navigation","end navigation","stop route","cancel route","end route") -> { pendingNavigate = false; pendingSearch = ""; searchEpoch++; stopRoute(); say("Navigation stopped.") }
+            cmd in listOf("close maps","close map","exit maps","exit navigation") -> { close(); say("Maps closed.") }
+            cmd in listOf("map voice commands","navigation commands","maps help","what can i say in maps") -> say("You can ask for directions, nearby restrooms, speed limits, arrival time, remaining distance, saved routes, home, work, parking, or report a road hazard.")
+            nav.matches(cmd) || searchCommand.matches(cmd) -> {
+                val match = nav.matchEntire(cmd) ?: searchCommand.matchEntire(cmd)!!
+                val q = match.groupValues[1]
+                pendingNavigate = nav.matches(cmd)
+                target = null; stopRoute(); open(q); say("Searching the map for $q.")
             }
             else -> return false
         }
@@ -559,6 +662,8 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     private fun closeResources() {
         generation++; busy = false; restroomBusy = false; pendingRestrooms = false; pendingNavigate = false
         stopRoute(); target = null; navLabel = null
+        pendingReport = null; reportDialog?.dismiss(); reportDialog = null
+        pendingPlaces = emptyList(); placesDialog?.dismiss(); placesDialog = null
         manager.removeUpdates(listener); speedLabel?.removeCallbacks(ticker)
         if (!paused) { view?.onPause(); view?.onStop() }
         view?.onDestroy()
