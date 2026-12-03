@@ -420,6 +420,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     private fun stopRoute() {
         routeEpoch++; routeBusy = false; route = null; offlineRoute = false; routeMeters = DoubleArray(0); traveledMeters = 0.0
         routeLine?.let { map?.removeAnnotation(it) }; routeLine = null
+        navigationPaused = false
         navLabel?.text = "No active route"
     }
     private fun findRestrooms() {
@@ -559,7 +560,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     fun handle(text: String, raw: String): Boolean {
         val cmd = text.removePrefix("please ").removePrefix("can you ").removePrefix("could you ").removeSuffix(" please").trim()
         val active = dialog?.isShowing == true
-        val restroom = Regex("""^(?:(?:find|show me|locate|take me to|navigate to|where is|where s) (?:the |a )?)?(?:nearest |closest |nearby )?(?:rest ?rooms?|bath ?rooms?|public toilets?|toilets?|rest stops?)(?: near me| nearby)?$""")
+        val restroom = Regex("""^(?:(?:find|find me|show me|locate|take me to|navigate to|where is|where s) (?:the |a )?)?(?:nearest |closest |nearby )?(?:rest ?rooms?|bath ?rooms?|public toilets?|toilets?|rest stops?)(?: near me| nearby)?$""")
         val nav = Regex("""^(?:navigate to|take me to|drive to|directions to|get directions to|give me directions to|route to|find a route to|how do i get to) (.+)$""")
         val searchCommand = Regex("""^(?:find on map|show me on map|search maps for|search the map for|find on the map) (.+)$""")
         val warning = Regex("""^(?:warn me if i m|warn me when i m|warn me if i am|set speed warning to) (\\d+|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty)(?: miles per hour| mph)?(?: over)?$""")
@@ -590,9 +591,9 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
                 else { prefs.edit().putInt("warning",n).apply(); say("Speed warning threshold set to $n miles per hour over the mapped limit.") }
             }
             restroom.matches(cmd) || cmd in listOf("i need a bathroom","i need a restroom","i need to use the bathroom","i need to use the restroom","bathroom break","find me a bathroom","find me a restroom") -> { pendingRestrooms = true; open(); findRestrooms() }
-            active && pendingPlaces.isNotEmpty() && SystemClock.elapsedRealtime()-placesAt < 120_000 && (cmd in listOf("closest one","nearest one","take me to the closest one","choose the closest","first one","navigate to the first one") || Regex("""^(?:choose|select|option|take me to option) (?:[1-9]|10|one|two|three|four|five|six|seven|eight|nine|ten)$""").matches(cmd)) -> {
+            active && pendingPlaces.isNotEmpty() && SystemClock.elapsedRealtime()-placesAt < 120_000 && (cmd in listOf("closest one","nearest one","take me to the closest one","choose the closest","first one","navigate to the first one") || Regex("""^(?:choose(?: option)?|select(?: option)?|option|take me to option) (?:[1-9]|10|one|two|three|four|five|six|seven|eight|nine|ten)$""").matches(cmd)) -> {
                 val word = cmd.substringAfterLast(" ")
-                selectPlace(if (cmd.endsWith("one") && cmd !in listOf("option one","choose one","select one","take me to option one")) 0 else (word.toIntOrNull() ?: number[word] ?: 1)-1)
+                selectPlace(if (cmd.endsWith("one") && word == "one") 0 else (word.toIntOrNull() ?: number[word] ?: 1)-1)
             }
             active && cmd in listOf("cancel restroom search","cancel map results") -> { pendingPlaces = emptyList(); pendingRestrooms = false; placesDialog?.dismiss(); say("Restroom selection cancelled.") }
             cmd in listOf("save route","save this route","save route offline","download this route") -> saveRoute()
@@ -640,7 +641,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
             cmd in listOf("map voice commands","navigation commands","maps help","what can i say in maps") -> say("You can ask for directions, nearby restrooms, speed limits, arrival time, remaining distance, saved routes, home, work, parking, or report a road hazard.")
             nav.matches(cmd) || searchCommand.matches(cmd) -> {
                 val match = nav.matchEntire(cmd) ?: searchCommand.matchEntire(cmd)!!
-                val q = match.groupValues[1]
+                val q = raw.trim().replace(Regex("(?i)^(?:(?:please|can you|could you)\\s+)*(?:navigate to|take me to|drive to|directions to|get directions to|give me directions to|route to|find a route to|how do i get to|find on map|show me on map|search maps for|search the map for|find on the map)\\s+"), "").replace(Regex("(?i)\\s+please[.!?]*$"), "").trim().ifBlank { match.groupValues[1] }
                 pendingNavigate = nav.matches(cmd)
                 target = null; stopRoute(); open(q); say("Searching the map for $q.")
             }
