@@ -1,0 +1,82 @@
+name: Irai Maps verified release
+on:
+  push:
+    branches: [feature/irai-maps]
+    paths:
+      - 'irai-android/**'
+      - '.github/workflows/irai-maps-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: irai-maps-release
+  cancel-in-progress: true
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/feature/irai-maps'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Build and verify signed release
+        working-directory: irai-android
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.IRAI_UPLOAD_KEYSTORE_BASE64 }}
+          ORG_GRADLE_PROJECT_IRAI_UPLOAD_KEY_ALIAS: ${{ secrets.IRAI_UPLOAD_KEY_ALIAS }}
+          ORG_GRADLE_PROJECT_IRAI_UPLOAD_KEY_PASSWORD: ${{ secrets.IRAI_UPLOAD_KEY_PASSWORD }}
+          ORG_GRADLE_PROJECT_IRAI_UPLOAD_STORE_PASSWORD: ${{ secrets.IRAI_UPLOAD_STORE_PASSWORD }}
+          EXPECTED_SHA1: '64:F2:1C:73:69:A5:0E:57:E1:D7:13:B0:C4:F7:A1:79:2B:03:A2:29'
+        run: |
+          set -euo pipefail
+          umask 077
+          KEYSTORE="$(mktemp "$RUNNER_TEMP/irai-upload-XXXXXX")"
+          trap 'rm -f "$KEYSTORE"' EXIT
+          test -n "$KEYSTORE_B64"
+          test -n "$ORG_GRADLE_PROJECT_IRAI_UPLOAD_KEY_ALIAS"
+          test -n "$ORG_GRADLE_PROJECT_IRAI_UPLOAD_KEY_PASSWORD"
+          test -n "$ORG_GRADLE_PROJECT_IRAI_UPLOAD_STORE_PASSWORD"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
+          unset KEYSTORE_B64
+          export ORG_GRADLE_PROJECT_IRAI_UPLOAD_STORE_FILE="$KEYSTORE"
+          actual="$(keytool -J-Duser.language=en -J-Duser.country=US -list -v -keystore "$KEYSTORE" -alias "$ORG_GRADLE_PROJECT_IRAI_UPLOAD_KEY_ALIAS" -storepass:env ORG_GRADLE_PROJECT_IRAI_UPLOAD_STORE_PASSWORD | awk '/SHA1:/{print $2; exit}')"
+          if [[ "$actual" != "$EXPECTED_SHA1" ]]; then
+            echo "::error::Upload certificate mismatch. Expected $EXPECTED_SHA1; found $actual"
+            exit 1
+          fi
+          echo "Original Google Play upload certificate verified."
+          chmod +x gradlew
+          ./gradlew --no-daemon clean assembleRelease bundleRelease
+          APK=app/build/outputs/apk/release/app-release.apk
+          AAB=app/build/outputs/bundle/release/app-release.aab
+          test -f "$APK"
+          test -f "$AAB"
+          jarsigner -verify "$AAB"
+          aab_sha="$(keytool -J-Duser.language=en -J-Duser.country=US -printcert -jarfile "$AAB" | awk '/SHA1:/{print $2; exit}')"
+          [[ "$aab_sha" == "$EXPECTED_SHA1" ]] || { echo "::error::AAB certificate mismatch"; exit 1; }
+          apk_sha="$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK" | awk '/Signer #1 certificate SHA-1 digest:/{print $NF; exit}' | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+          [[ "$apk_sha" == "${EXPECTED_SHA1//:/}" ]] || { echo "::error::APK certificate mismatch"; exit 1; }
+          version="$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK" | sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p")"
+          [[ "$version" == 19 ]] || { echo "::error::Unexpected APK version code $version"; exit 1; }
+          mkdir -p verified-release
+          cp "$APK" verified-release/Irai-v19.apk
+          cp "$AAB" verified-release/Irai-v19.aab
+          cd verified-release
+          sha256sum Irai-v19.apk Irai-v19.aab > SHA256SUMS.txt
+      - name: Upload verified new release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: Irai-v19-verified-release
+          path: irai-android/verified-release/
+          if-no-files-found: error
+          retention-days: 7
