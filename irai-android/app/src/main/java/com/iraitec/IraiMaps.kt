@@ -87,7 +87,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
         speedLabel?.setTextColor(if (over) Color.rgb(255,100,100) else Color.WHITE)
         val threshold = prefs.getInt("warning", -1)
         val now = SystemClock.elapsedRealtime()
-        if (over && threshold >= 0 && speed!! - posted!! >= threshold && now - lastWarning > 60_000) {
+        if (over && threshold >= 0 && speed!! - posted!! >= threshold && (lastWarning == 0L || now - lastWarning > 60_000)) {
             lastWarning = now
             say("You may be above the mapped speed limit. Check the posted signs.")
         }
@@ -102,7 +102,7 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
     fun open(query: String = "") {
         if (query.isNotBlank()) pendingSearch = query
         if (dialog?.isShowing == true) {
-            if (query.isNotBlank()) find(query)
+            if (query.isNotBlank() && map != null) find(query)
             return
         }
         try {
@@ -253,7 +253,13 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
                         val candidates = mutableListOf<Int>()
                         if (edges != null) for (i in 0 until edges.length()) {
                             val edge = edges.optJSONObject(i) ?: continue
-                            val info = edge.optJSONObject("edge_info") ?: continue
+                            val lat = edge.optDouble("correlated_lat", Double.NaN)
+                            val lon = edge.optDouble("correlated_lon", Double.NaN)
+                            if (!lat.isFinite() || !lon.isFinite()) continue
+                            val distance = FloatArray(1)
+                            Location.distanceBetween(f.latitude, f.longitude, lat, lon, distance)
+                            if (distance[0] > 30f) continue
+                            val info = edge.optJSONObject("edge") ?: continue
                             val kmh = info.optDouble("speed_limit",0.0)
                             if (kmh > 0 && kmh <= 160) candidates.add((kmh / 1.609344).roundToInt())
                             else candidates.add(0)
