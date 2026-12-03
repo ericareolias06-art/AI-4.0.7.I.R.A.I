@@ -50,6 +50,7 @@ android {
     }
 }
 dependencies {
+    implementation("org.maplibre.gl:android-sdk:11.8.0")
     implementation("com.android.billingclient:billing-ktx:8.0.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.apache.commons:commons-compress:1.27.1")
