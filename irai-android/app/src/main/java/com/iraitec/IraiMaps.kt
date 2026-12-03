@@ -148,8 +148,8 @@ class IraiMaps(private val activity: MainActivity, private val say: (String) -> 
                 startLocation()
             }, LinearLayout.LayoutParams(0, -2, 1f))
             controls.addView(button("Voice") {
-                // Close the dialog to restore the existing assistant microphone UI.
-                d.dismiss(); activity.startMapsVoice()
+                // Reuse the assistant recognition flow without losing GPS state.
+                activity.startMapsVoice()
             }, LinearLayout.LayoutParams(0, -2, 1f))
             controls.addView(button("Close") { d.dismiss() }, LinearLayout.LayoutParams(0, -2, 1f))
             panel.addView(controls)
