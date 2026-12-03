@@ -54,6 +54,9 @@ import kotlin.concurrent.thread
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
+    private val iraiMaps by lazy { IraiMaps(this, ::speakResponse) }
+    internal fun startMapsVoice() { startVoiceCommand() }
+
 
     private val api =
         "https://ai-4-0-7-i-r-a-i-1.onrender.com"
@@ -1144,6 +1147,7 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
 
         when (requestCode) {
+            7301 -> iraiMaps.permissionResult()
             1002 -> {
                 if (permissionSetupActive) advancePermissionSetup()
                 else requestMicrophonePermissionAfterNotifications()
@@ -2116,6 +2120,8 @@ class MainActivity : Activity() {
             }
             return
         }
+
+        if (iraiMaps.handle(text, rawSpokenAnswer)) return
 
         if (IraiBrightnessControl.isCommand(text)) {
             speakResponse(IraiBrightnessControl.execute(this, text))
@@ -4647,6 +4653,7 @@ class MainActivity : Activity() {
         content.addView(label("Choose what you'd like to do.", 14, if (isDarkAppearance()) Color.rgb(172, 208, 240) else Color.rgb(148, 76, 123)).apply {
             setPadding(0, dp(3), 0, dp(17))
         })
+        content.addView(menuButton("🗺️  Irai Maps", "Explore the map, GPS speed and mapped speed limits") { iraiMaps.open() })
         content.addView(menuButton("💬  Text Message Assistant", "Tell I.R.A.I what you want to say and let her draft a text") {
             startTextMessageFlow()
         })
@@ -5901,6 +5908,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        iraiMaps.resume()
         voiceWatchdogEnabled = true
         handler.removeCallbacks(voiceWatchdog)
         handler.postDelayed(voiceWatchdog, 12_000L)
@@ -5926,12 +5934,14 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        iraiMaps.pause()
         voiceWatchdogEnabled = false
         handler.removeCallbacks(voiceWatchdog)
         super.onPause()
     }
 
     override fun onDestroy() {
+        iraiMaps.close()
         voiceWatchdogEnabled = false
         handler.removeCallbacks(voiceWatchdog)
         removeStickyNote()
